@@ -40,15 +40,16 @@
 # answers nothing takes, it exercises all four allocations at a real 1.2 MB scratch size, and the
 # blit it feeds writes its band at a real offset which this file reads back.
 #
-# ⛔ WHAT REMAINS UNGATED, said plainly rather than faked:
+# ⛔ WHAT THIS FILE CANNOT REACH, said plainly rather than faked. Since 0.11.0
+# `programs/present_geom_test.cyr` holds 1 and 2 against the real device, on a machine that has one:
 #   1. `sd_present_open`'s body — the string "/dev/fb0" and the delegation to
-#      `sd_present_open_path`. Its argument IS the live display. An edit that misspelled the device
-#      or dropped the call leaves all 30 suites green; only a display can tell.
+#      `sd_present_open_path`. An edit that misspelled the device or dropped the call leaves this
+#      suite green.
 #   2. The ioctl-ANSWERED direction inside `_sd_present_probe`. All four branches there — the three
 #      `<= 0` fallbacks and the `pitch < minpitch` clamp — are driven in the FALLBACK direction
 #      only, because nothing this suite is allowed to open can return real geometry. In particular
 #      the four `load32` offsets into the ioctl buffers (`xres` +0, `yres` +4, `bits_per_pixel` +24,
-#      `line_length` +48) are asserted by NO suite: a wrong offset reads a 0 out of a zeroed buffer
+#      `line_length` +48) are not asserted here: a wrong offset reads a 0 out of a zeroed buffer
 #      and lands on the same 640x480x32 this file checks. Those offsets are the `fb_var_screeninfo`
 #      / `fb_fix_screeninfo` ABI, and only a framebuffer can gate them.
 #   3. REACHING `bpp == 16` THROUGH THE PROBE. This suite blits at 32 bpp because that is what the
@@ -56,11 +57,11 @@
 #      anything else. ⚠ The PACKING itself is not a gap: `programs/stride_test.cyr` checks 96-97
 #      build a 16 bpp presenter record by hand (`st_presenter(fd, 30, 22, 16, 64)`) and assert the
 #      exact RGB565 word — MEASURED, a `(r >> 3)` -> `(r >> 2)` mutation of `sd_present_blit` fails
-#      stride_test #97 and nothing else. What no suite can reach is the ROUTE: probe -> 16.
+#      stride_test #97 and nothing else. What only such a device can reach is the ROUTE: probe -> 16.
 #
 # ⭐ AND WHAT IS GATED HERE AND NOWHERE ELSE: the three `memset`s inside the presenter. Every other
 # caller in the tree allocates from the global bump allocator, which hands back fresh zeroed pages,
-# so deleting any of the three leaves all 30 suites green. Group I opens through an arena filled
+# so deleting any of the three leaves every other suite green. Group I opens through an arena filled
 # with 0xAB and reset — the frame-arena shape `lib/alloc.cyr` documents as REUSE — which is the only
 # arrangement in which those three lines are observable. See group I's own comment for the measured
 # consequence of each.
@@ -94,25 +95,40 @@ fn check(got, want): i64 {
 # listing itself is holding: the process's own count is entries - 3. Both buffers come from the
 # GLOBAL alloc, never sd_alloc, so an armed hook never sees them and a refusal can never blind the
 # instrument measuring it.
+# ⚠ AGNOS has no /proc. There the count asks fd_kind#111 about each of the 32 numbers its
+# descriptor table can hold: at least 1 for an open one, -1 for a closed one.
 var g_po_dirbuf = 0;
 var g_po_win = 0;
 
+#ifdef CYRIUS_TARGET_AGNOS
 fn po_fd_count(): i64 {
-    var d = syscall(2, "/proc/self/fd", 65536, 0);      # open O_RDONLY|O_DIRECTORY
+    var n = 0;
+    var i = 0;
+    while (i < 32) {
+        if (sys_fd_kind(i) >= 1) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+#endif
+#ifndef CYRIUS_TARGET_AGNOS
+fn po_fd_count(): i64 {
+    var d = file_open("/proc/self/fd", 0, 0);        # O_RDONLY
     if (d < 0) { return 0 - 1; }
     var n = 0;
-    var got = syscall(217, d, g_po_dirbuf, 4096);       # getdents64
+    var got = xgetdents(d, g_po_dirbuf, 4096);
     while (got > 0) {
         var pos = 0;
         while (pos < got) {
             n = n + 1;
             pos = pos + load16(g_po_dirbuf + pos + 16); # linux_dirent64.d_reclen
         }
-        got = syscall(217, d, g_po_dirbuf, 4096);
+        got = xgetdents(d, g_po_dirbuf, 4096);
     }
-    syscall(3, d);
+    sys_close(d);
     return n - 3;
 }
+#endif
 
 # Field `off` of presenter `p`, or -1 for a null one. ⚠ Every geometry check below goes through
 # this rather than a bare load64: a mutation that makes an open return 0 should fail the `p != 0`
@@ -171,28 +187,28 @@ fn po_restore(): i64 {
 # ---- the stand-in file --------------------------------------------------------------------
 # Create/truncate `path` as an empty regular file and close it again. Returns 0, or -1.
 fn po_make_file(path): i64 {
-    var fd = syscall(2, path, 578, 420);   # O_RDWR|O_CREAT|O_TRUNC, mode 0644
+    var fd = file_open(path, 578, 420);   # O_RDWR|O_CREAT|O_TRUNC, mode 0644
     if (fd < 0) { return 0 - 1; }
-    syscall(3, fd);
+    sys_close(fd);
     return 0;
 }
 
 # Byte length of `path`, or -1.
 fn po_file_size(path): i64 {
-    var fd = syscall(2, path, 0, 0);
+    var fd = file_open(path, 0, 0);
     if (fd < 0) { return 0 - 1; }
-    var n = syscall(8, fd, 0, 2);          # lseek SEEK_END
-    syscall(3, fd);
+    var n = sys_lseek(fd, 0, 2);           # SEEK_END
+    sys_close(fd);
     return n;
 }
 
 # Read `n` bytes of `path` from `off` into g_po_win; returns the count read, or -1.
 fn po_read_at(path, off, n): i64 {
-    var fd = syscall(2, path, 0, 0);
+    var fd = file_open(path, 0, 0);
     if (fd < 0) { return 0 - 1; }
-    syscall(8, fd, off, 0);                # lseek SEEK_SET
-    var got = syscall(0, fd, g_po_win, n);
-    syscall(3, fd);
+    sys_lseek(fd, off, 0);                 # SEEK_SET
+    var got = sys_read(fd, g_po_win, n);
+    sys_close(fd);
     return got;
 }
 
@@ -210,7 +226,7 @@ fn main(): i64 {
     store8(g_po_win, 65);
     var fb = "build/present_open_test.fb";
     var gone = "build/present_open_test_missing.fb";
-    syscall(87, gone);                                                 # unlink: it must NOT exist
+    xunlink(gone);                                                     # it must NOT exist
 
     # ── A) CALIBRATE THE INSTRUMENT ──────────────────────────
     # Every leak claim below is a difference of this number, so it is pinned first, in both
@@ -223,14 +239,14 @@ fn main(): i64 {
     # out of every claim in the file, all of which are `base + n`.
     var base = po_fd_count();
     check(base >= 3, 1);                                               # 1
-    var t1 = syscall(2, fb, 578, 420);
+    var t1 = file_open(fb, 578, 420);
     check(t1 >= 0, 1);                                                 # 2
     check(po_fd_count(), base + 1);                                    # 3 — one open, one entry
-    var t2 = syscall(2, fb, 578, 420);
+    var t2 = file_open(fb, 578, 420);
     check(po_fd_count(), base + 2);                                    # 4
-    syscall(3, t2);
+    sys_close(t2);
     check(po_fd_count(), base + 1);                                    # 5 — and it counts back down
-    syscall(3, t1);
+    sys_close(t1);
     check(po_fd_count(), base);                                        # 6
     g_po_arena = arena_new_growable(4194304);
     check(g_po_arena != 0, 1);                                         # 7
@@ -307,17 +323,29 @@ fn main(): i64 {
     # ⛔ The guard is `fd < 0` and not `fd <= 0`, and only this arrangement can tell the two
     # spellings apart: with stdin closed the next open() returns the lowest free number, 0, and a
     # `<= 0` guard would refuse a perfectly good framebuffer — the failure mode of a daemon that
-    # closed its standard streams before opening the display. stdin is restored from /dev/null
-    # before the group ends, and check 53 proves the count came back.
+    # closed its standard streams before opening the display. The number is taken again before the
+    # group ends — by /dev/null, or on AGNOS, which has none, by the stand-in file read-only — and
+    # check 53 proves the count came back.
+    # ⚠ THE AGNOS KERNEL NEVER GIVES OUT 0: its open() starts at 1, and 0 stays closed. An AGNOS binary
+    # gets 0 here only under mirshi, whose descriptors are Linux's. So on AGNOS the group follows the
+    # number it was given, and it is the Linux builds that hold the guard on every run.
     # ⚠ Nothing here reads stdin, and the check printer writes to fd 2.
-    syscall(3, 0);
-    var zfd = syscall(2, fb, 2, 0);                                    # O_RDWR, and it lands on 0
-    check(zfd, 0);                                                     # 48
+    sys_close(0);
+    var zfd = file_open(fb, 2, 0);                                     # O_RDWR, and it lands on 0
+    var num = 0;
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (zfd > 0) { num = zfd; }
+    #endif
+    check(zfd, num);                                                   # 48
     var pz = sd_present_open_fd(zfd);
     check(pz != 0, 1);                                                 # 49 ⭐ `<= 0` would return 0 here
-    check(po_field(pz, SD_PRES_FD_OFFSET), 0);                          # 50 — held by number
+    check(po_field(pz, SD_PRES_FD_OFFSET), num);                        # 50 — held by number
     check(sd_present_close(pz), SADISH_OK);                            # 51
-    check(syscall(2, "/dev/null", 0, 0), 0);                           # 52 — stdin back, on 0 again
+    var filler = "/dev/null";
+    #ifdef CYRIUS_TARGET_AGNOS
+    filler = fb;
+    #endif
+    check(file_open(filler, 0, 0), num);                               # 52 — something on it again
     check(po_fd_count(), base);                                        # 53
     check(po_file_size(fb), 204800 + 819200);                          # 54 — and the band is untouched
 
@@ -386,7 +414,7 @@ fn main(): i64 {
     # ⛔ The half of the contract a caller gets wrong: on a refusal sadish closes the fd the CALLER
     # opened, so the caller must not close it again. Asserted rather than described, because the
     # opposite convention is just as plausible and only the code says which one this is.
-    var own = syscall(2, fb, 2, 0);                                    # open O_RDWR
+    var own = file_open(fb, 2, 0);                                     # O_RDWR
     check(own >= 0, 1);                                                # 82
     check(po_fd_count(), base + 1);                                    # 83
     po_fail_only(1);
@@ -395,7 +423,7 @@ fn main(): i64 {
     check(po_fd_count(), base);                                        # 85 ⭐ sadish closed the caller's fd
     check(po_fd_dead(own), 1);                                         # 86 — a second close would be a bug
     # And on success the presenter holds that same descriptor, by number.
-    var own2 = syscall(2, fb, 2, 0);
+    var own2 = file_open(fb, 2, 0);
     var p3 = sd_present_open_fd(own2);
     check(p3 != 0, 1);                                                 # 87
     check(po_field(p3, SD_PRES_FD_OFFSET), own2);                       # 88 ⭐ the caller's fd, not a new one
@@ -483,7 +511,7 @@ fn main(): i64 {
     # here: pointing an 819,200-byte write at a number this process does not own is exactly what a
     # test must not do.
     check(po_make_file(fb), 0);                                        # 124
-    var ro = syscall(2, fb, 0, 0);                                     # open O_RDONLY
+    var ro = file_open(fb, 0, 0);                                      # O_RDONLY
     check(ro >= 0, 1);                                                 # 125
     var pro = sd_present_open_fd(ro);
     check(pro != 0, 1);                                                # 126 ⭐ no complaint at open
@@ -504,4 +532,4 @@ fn main(): i64 {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+syscall(SYS_EXIT, exit_code);

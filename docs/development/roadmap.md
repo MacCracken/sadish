@@ -1,10 +1,10 @@
 # sadish roadmap
 
-**Where we are:** 0.12.1. 35 RUN suites green; `fmt`, `lint`, `vet` and `distlib --check` clean;
-`dist/` in sync and `cyrius.lock` gated; toolchain pinned to **6.7.18**; the host build
-diagnostic-free and the aarch64 + AGNOS cross-builds gated. agnos's `tests/gpu/refagree.cyr` holds
-the default fill byte-identical across 200 random paths — green through every release since 0.6.0,
-and the standing proof that a change did not move a pixel.
+**Where we are:** 0.12.2. 35 RUN suites green, on x86_64 and as aarch64 and AGNOS binaries (under
+qemu and mirshi); `fmt`, `lint`, `vet` and `distlib --check` clean; `dist/` in sync and `cyrius.lock`
+gated; toolchain pinned to **6.7.24**; the host build diagnostic-free. agnos's
+`tests/gpu/refagree.cyr` holds the default fill byte-identical across 200 random paths — green
+through every release since 0.6.0, and the standing proof that a change did not move a pixel.
 
 ⛔ **THIS FILE IS WHAT IS LEFT, NOT WHAT WAS DONE.** Finished work is deleted from here once
 [`../../CHANGELOG.md`](../../CHANGELOG.md) carries its measurements and a source header carries its
@@ -39,6 +39,7 @@ The measurements and contracts live in [`../../CHANGELOG.md`](../../CHANGELOG.md
 | v0.11.3 | the 6.6.20 pin — output unchanged across 152 measurements; a 3-leaf compile-verified sidecar; a tracked, gated `cyrius.lock` |
 | v0.12.0 | the 6.7.9 pin — onto cyrius's 6.7 language line with no source change; output unchanged; the lock gated by `deps --locked` |
 | v0.12.1 | the 6.7.18 pin — output unchanged; execution coverage: 153 of 155 public fns run, and the 2 that don't have no callers |
+| v0.12.2 | the 6.7.24 pin — output unchanged; on AGNOS the PPM writer works and the presenter's open fails cleanly; all 35 suites also run as AGNOS and aarch64 binaries |
 
 ---
 
@@ -70,6 +71,12 @@ consumers to write against the codes, which pre-commits nothing.
 told apart only by a process-wide flag. `SADISH_ERR_UNSUPPORTED` had **zero** return sites until
 0.11.0. A caller cannot currently tell several of these apart, and 1.0 makes that permanent.
 
+**`sd_present_blit` answers `SADISH_OK` over a write that failed.** `sd_present_open_fd`'s header says
+so and `programs/present_open_test.cyr` group J asserts it: a presenter on a read-only or a closed
+descriptor displays nothing and reports success. `sd_surface_write_ppm` did the same until 0.12.2,
+against its own header, and now answers `SADISH_ERR_OTHER`. The blit could too, by one comparison.
+⇒ That changes a documented answer of a public function, so it belongs with the codes above.
+
 **What a hook can refuse — narrowed by 0.10.0.** VERIFIED: a fill, and a styled or dashed stroke, no
 longer allocate on the `sd_alloc` seam at all, so a consumer's hook **cannot starve them**. Their
 `SADISH_ERR_OOM` returns remain reachable only through the process scratch and the edge list, which
@@ -80,9 +87,10 @@ one") is still true and now covers far fewer situations. Decide whether that asy
 shipped contract, or whether the round stroker should be brought in line. `src/alloc.cyr` states it
 either way and `programs/stroke_oom_test.cyr` gates both halves.
 
-**Two public fns that nothing runs.** MEASURED (0.12.1, `cyrius coverage`'s execution mode over the
-35 suites): 153 of 155 public fns are entered at least once. The two that never are, `sd_ray_cross`
-(`src/raster.cyr`) and `sd_pt_mid` (`src/path.cyr`), have **zero callers** in `src/` or `programs/`.
+**Two public fns that nothing runs.** MEASURED (0.12.1, again at 0.12.2, `cyrius coverage`'s
+execution mode over the 35 suites): 153 of 155 public fns are entered at least once. The two that
+never are, `sd_ray_cross` (`src/raster.cyr`) and `sd_pt_mid` (`src/path.cyr`), have **zero callers**
+in `src/` or `programs/`.
 `sd_pt_mid`'s header already says so, and why it is kept. `sd_ray_cross`'s does not.
 ⇒ Each one is either a contract, and gets a suite that runs it, or it leaves the bundle before 1.0
 freezes it.
@@ -132,11 +140,14 @@ is the contract.
 
 ### Infrastructure
 
-**Nothing PROVES sadish runs on AGNOS.** VERIFIED: 0.9.1's cross-target step link-checks `--aarch64`
-and `--agnos` and fails on the compiler's `raw syscall` diagnostic, which is what was missing — but
-it **runs nothing**. CI has neither an aarch64 nor an AGNOS host. Compiling for AGNOS is proven;
-behaving there is UNKNOWN from inside this repo and needs hardware or an emulator that is not ours
-to add.
+**CI runs no suite on the AGNOS kernel.** Since 0.12.2 it runs all 35 suites as AGNOS binaries, under
+[mirshi](https://github.com/MacCracken/mirshi), which translates AGNOS system calls on the Linux
+kernel. That proves sadish's side of each call, and the kernel does not answer every one the same way:
+a write from a null buffer is -1 there and 0 under mirshi, even at length 0, and `open` never gives
+out descriptor 0. MEASURED by hand at 0.12.2: the 35 suites on AGNOS 1.58.2, booted in QEMU with 2 GB,
+without a failure. With 512 MB `flatten_bound_test` runs out of memory (it allocates 319 MB in all).
+What is left is to repeat that in CI, which needs a kernel image, a bootloader and OVMF there. No
+suite has run on AGNOS on hardware.
 
 **`sd_present_blit` is the last ungated call.** 0.11.0 gated the device line —
 `programs/present_geom_test.cyr` opens the real framebuffer and asserts its geometry against an
@@ -164,10 +175,10 @@ VERIFIED: the wrapper already exists in the vendored stdlib — `sys_blit(src, w
 ⚠ The honest framing: this is a **presenter backend** (`src/present.cyr`, beside the Linux
 `/dev/fb0` path), not a coverage-blit fast path — the `TODO` sits in `raster.cyr` next to
 `sd_canvas_blit_at`, which composites coverage onto a surface and never touches a framebuffer.
-⇒ **UNKNOWN, and it gates two other entries:** whether aethersafha wants sadish presenting at all,
-or only producing premultiplied surfaces for the compositor to blit. That answer decides whether
-this is a 1.0 item or not work at all — and it is also the real close for the raw `open` / `ioctl`
-recorded below.
+⇒ **UNKNOWN:** whether aethersafha wants sadish presenting at all, or only producing premultiplied
+surfaces for the compositor to blit. That answer decides whether this is a 1.0 item or not work at
+all. Until then `sd_present_open` is 0 on AGNOS, which has no `/dev/fb0`, and a caller falls back to
+`sd_surface_write_ppm`, which does write there (0.12.2).
 
 ---
 
@@ -176,27 +187,39 @@ recorded below.
 Rules a closed item left behind. Each cost something to learn, and each is the kind a later reader
 would undo in good faith.
 
-**Do not re-gate `fmt` on `cyrius fmt --check`.** MEASURED (0.9.1): it exits 0 on files the 6.6.6
-formatter would still rewrite, while `cyrius audit`'s fmt stage fails them. CI formats in place and
-lets `git diff --exit-code` report.
+**Do not re-gate `fmt` on `cyrius fmt --check`.** It accepts a continuation line indented by 4 a
+paren level where the formatter writes 2, so it exits 0 on files the formatter would still rewrite.
+That is cyrius's design, not a bug waiting for a release. MEASURED at 0.9.1 (cyrius 6.6.6) and again
+at 6.7.24, on the `programs/paint_focal_test.cyr` that 0.9.1 re-indented. CI formats in place and
+lets `git diff` report.
 
 **Resolve `lib/` with `cyrius deps`, not `cyrius update`.** `deps` vendors the 9 declared stdlib
-leaves plus their transitive peers — 25 files at 6.6.20 through 6.7.18 (24 at 6.6.6;
-`alloc.cyr` now includes `poison.cyr`), which is what `.gitignore` and CI describe, and
+leaves plus their transitive peers — 27 files at 6.7.24 (25 at 6.6.20 through 6.7.18, 24 at 6.6.6;
+`alloc_scope.cyr` and `mmap.cyr` are new), which is what `.gitignore` and CI describe, and
 `cyrius.lock` records and CI gates. `update` vendors the whole store snapshot: same versions,
 wrong shape.
 
-**`open` and `ioctl` stay raw in `src/present.cyr`; do NOT "finish" the syscall sweep.** 0.9.1
-replaced `1`/`3`/`8` with `SYS_WRITE` / `SYS_CLOSE` / `SYS_LSEEK` at 11 sites. The other two have no
-portable spelling: **aarch64 has no `open`** (only `openat`, so no `SYS_OPEN`) and **AGNOS has no
-`ioctl`**. MEASURED: naming them fails the `--aarch64` and `--agnos` link-checks outright. All four
-remaining raw calls belong to the Linux `/dev/fb0` sink, which is Linux-only by design; the real
-close is the AGNOS presenter backend, not a rename. The reasoning is written at the call site.
-⚠ `programs/` keeps its raw numbers and should — the suites are host-only and never cross-compiled.
+**`src/` makes no raw `syscall()`; it calls the stdlib's `sys_*` wrappers.** A raw number is another
+call on another target, and the compiler warns about only some of them. Through 0.12.1 `open` and
+`ioctl` stayed raw, because the constants the others moved to do not exist for them on every target
+(aarch64 has no `SYS_OPEN`, AGNOS no `SYS_IOCTL`). On AGNOS their numbers, 2 and 16, are `getpid` and
+`kill`, so `sd_surface_write_ppm` wrote its picture to a descriptor numbered like the process and
+answered `SADISH_OK`. `sys_open` exists on every target, but takes other arguments on AGNOS, which is
+what the two open helpers at the top of `src/present.cyr` are for. CI refuses a raw call in `src/`.
+⚠ A wrapper is a floor: the bundle is compiled by its CONSUMER's cyrius, whose stdlib has to have it.
+The floor is 6.6.5, for `sys_lseek` on Linux. AGNOS's `sys_ioctl` came with 6.7.9 and only answers
+-38, so `_sd_present_probe` leaves its two ioctls out there instead of raising the floor for them.
+MEASURED at 0.12.2 with a small presenting consumer on ten pins, 6.6.0 to 6.7.24; CI does not repeat it.
+⚠ The stdlib's `file_open` hides that difference as well. sadish does not use it, because it would
+add `io` to what every consumer of the bundle has to have in scope.
+⚠ `programs/` keeps `syscall(1, …)`: it is `write` on x86_64 Linux and on AGNOS, and the compiler
+translates it for aarch64. The rest go through the stdlib there too, since the suites run on all
+three, but for `setrlimit` in `present_test`, which has no wrapper and is Linux-only.
 
 **`docs/api.md` is a SECOND copy; the source headers are normative.** Where the two disagree the
-header is right and the reference is the bug. ⚠ `cyrius doc` cannot generate it: it emits only the
-LAST LINE of each doc comment, which for this tree's multi-paragraph headers is usually a fragment.
+header is right and the reference is the bug. ⚠ It stays written by hand. Since cyrius 6.7.21
+`cyrius doc` emits each header whole (it was the last line only), and these headers are long on
+purpose: its output is them, not a reference.
 
 **`sadish_version()` is derived from `VERSION` by CI.** It returned 900 through 0.9.1 AND 0.10.0 —
 across an ABI break — because the gate asserted the same stale literal. Bump both, or CI stops you.

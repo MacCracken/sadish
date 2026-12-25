@@ -345,15 +345,15 @@ a genuinely **transparent** result — the straight blits force destination alph
 
 | function | → |
 |---|---|
-| `sd_surface_write_ppm(s, path)` | binary P6 PPM; the headless/CI/debug sink |
+| `sd_surface_write_ppm(s, path)` | binary P6 PPM; the headless/CI/debug sink. `SADISH_ERR_OTHER` if the file won't open, does not take every byte, or fails to close |
 | `sd_present_open()` | open `/dev/fb0`, probe geometry → an `SdPresenter`, or 0 |
 | `sd_present_open_path(path)` / `_fd(fd)` | the same, by name / onto a descriptor you hold |
-| `sd_present_blit(p, s)` | ⛔ **writes to the live display** |
+| `sd_present_blit(p, s)` | ⛔ **writes to the live display**. ⚠ It does not look at what that write answers: `SADISH_OK` does not say the device took it |
 | `sd_present_close(p)` | closes the fd; `SADISH_OK` always, 0 is a documented no-op |
 
 ⚠ The fb0 path is **Linux-specific**. The AGNOS sink (kernel `blit#39`) is a separate backend that
-does not exist yet. ⚠ `sd_present_open` opens, probes and allocates but **paints nothing** — only
-`sd_present_blit` touches the display.
+does not exist yet: `sd_present_open()` is 0 there, and the PPM writer works. ⚠ `sd_present_open`
+opens, probes and allocates but **paints nothing** — only `sd_present_blit` touches the display.
 
 ---
 

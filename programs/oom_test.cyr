@@ -193,10 +193,10 @@ fn oom_fill_sum(cv, p): i64 {
 }
 
 fn oom_slurp(path, buf, cap): i64 {
-    var fd = syscall(2, path, 0, 0);
+    var fd = file_open(path, 0, 0);
     if (fd < 0) { return 0 - 1; }
-    var n = syscall(0, fd, buf, cap);
-    syscall(3, fd);
+    var n = sys_read(fd, buf, cap);
+    sys_close(fd);
     return n;
 }
 
@@ -350,20 +350,20 @@ fn main(): i64 {
     # ⛔ A REGULAR FILE, never /dev/fb0. O_RDWR|O_CREAT|O_TRUNC = 2|64|512 = 578, mode 0644 = 420.
     var probe = alloc(8);
     store8(probe, 65);
-    var fd1 = syscall(2, "build/oom_test.fb", 578, 420);
+    var fd1 = file_open("build/oom_test.fb", 578, 420);
     check(fd1 >= 0, 1);                                                # 68
     oom_budget(0);
     check(_sd_presenter_build(fd1, 30, 22, 32, 128), 0);               # 69 — the 72 B record refused
     oom_restore();
     check(syscall(1, fd1, probe, 1) < 0, 1);                           # 70 ⭐ the fd was closed (EBADF)
-    var fd2 = syscall(2, "build/oom_test.fb", 578, 420);
+    var fd2 = file_open("build/oom_test.fb", 578, 420);
     check(fd2 >= 0, 1);                                                # 71
     oom_budget(1);
     check(_sd_presenter_build(fd2, 30, 22, 32, 128), 0);               # 72 — pitch*yres scratch refused
     check(g_grants, 1);                                                # 73
     oom_restore();
     check(syscall(1, fd2, probe, 1) < 0, 1);                           # 74 ⭐ closed on this path too
-    var fd3 = syscall(2, "build/oom_test.fb", 578, 420);
+    var fd3 = file_open("build/oom_test.fb", 578, 420);
     check(fd3 >= 0, 1);                                                # 75
     oom_budget(2);
     var pres = _sd_presenter_build(fd3, 30, 22, 32, 128);
@@ -378,30 +378,30 @@ fn main(): i64 {
     # above. On a REGULAR FILE both ioctls fail and leave the zeroed buffers, so the <= 0 fallbacks
     # give 640x480x32 at a 2,560 B pitch — geometry sadish chose, not the display's, and the whole
     # point: this reaches every allocation guard sd_present_open has without opening /dev/fb0.
-    var fd4 = syscall(2, "build/oom_test.fb", 578, 420);
+    var fd4 = file_open("build/oom_test.fb", 578, 420);
     check(fd4 >= 0, 1);                                                # 82
     oom_fail_only(1);
     check(_sd_present_probe(fd4), 0);                                  # 83 — vinfo refused
     oom_restore();
     check(syscall(1, fd4, probe, 1) < 0, 1);                           # 84 — fd closed
-    var fd5 = syscall(2, "build/oom_test.fb", 578, 420);
+    var fd5 = file_open("build/oom_test.fb", 578, 420);
     oom_fail_only(2);
     check(_sd_present_probe(fd5), 0);                                  # 85 — finfo refused
     check(g_grants, 1);                                                # 86
     oom_restore();
     check(syscall(1, fd5, probe, 1) < 0, 1);                           # 87 — fd closed
-    var fd6 = syscall(2, "build/oom_test.fb", 578, 420);
+    var fd6 = file_open("build/oom_test.fb", 578, 420);
     oom_fail_only(3);
     check(_sd_present_probe(fd6), 0);                                  # 88 — the 72 B record refused
     oom_restore();
     check(syscall(1, fd6, probe, 1) < 0, 1);                           # 89 — fd closed
-    var fd7 = syscall(2, "build/oom_test.fb", 578, 420);
+    var fd7 = file_open("build/oom_test.fb", 578, 420);
     oom_fail_only(4);
     check(_sd_present_probe(fd7), 0);                                  # 90 — the blit scratch refused
     check(g_grants, 3);                                                # 91
     oom_restore();
     check(syscall(1, fd7, probe, 1) < 0, 1);                           # 92 — fd closed
-    var fd8 = syscall(2, "build/oom_test.fb", 578, 420);
+    var fd8 = file_open("build/oom_test.fb", 578, 420);
     oom_budget(4);
     var pres2 = _sd_present_probe(fd8);
     oom_restore();
@@ -564,7 +564,7 @@ fn main(): i64 {
     var zppm = "build/oom_test_zero.ppm";
     # ⚠ Unlink first. A stale file from a previous run would let checks 146-147 read bytes THIS run
     # never wrote — MEASURED: with the n > 0 guard deleted AND this line deleted, only 145 fails.
-    syscall(87, zppm);
+    xunlink(zppm);
     check(sd_surface_write_ppm(zs, zppm), SADISH_OK);                  # 145 ⭐ not SADISH_ERR_OOM
     check(oom_slurp(zppm, got, 256), 11);                              # 146 — the header, and only it
     check(oom_diff(got, "P6\n0 4\n255\n", 11), 0);                     # 147 — and it is a real P6 header
@@ -610,4 +610,4 @@ fn main(): i64 {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+syscall(SYS_EXIT, exit_code);

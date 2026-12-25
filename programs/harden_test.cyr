@@ -123,8 +123,8 @@ fn main(): i64 {
     # presenter whose ioctls all fail, so the probe's fallbacks make it 640x480x32 — a fixed,
     # known geometry to test the crop against.
     var fpath = "build/harden_test.fb";
-    var mk = syscall(2, fpath, 577, 420);      # open O_WRONLY|O_CREAT|O_TRUNC, 0644
-    if (mk >= 0) { syscall(3, mk); }
+    var mk = file_open(fpath, 577, 420);        # open O_WRONLY|O_CREAT|O_TRUNC, 0644
+    if (mk >= 0) { sys_close(mk); }
     var pres = sd_present_open_path(fpath);
     check(pres != 0, 1);                                               # 44
     check(load64(pres + SD_PRES_XRES_OFFSET), 640);                    # 45 — the fallback geometry
@@ -279,4 +279,4 @@ fn main(): i64 {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+syscall(SYS_EXIT, exit_code);

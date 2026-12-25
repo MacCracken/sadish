@@ -3,7 +3,7 @@
 # present.cyr — takes an SdSurface and displays it. Two sinks:
 #
 #   1. sd_surface_write_ppm(s, path) — write the surface as a binary P6 PPM.
-#      Platform-neutral (file syscalls only); the headless / CI / debug path.
+#      Platform-neutral (file calls only); the headless / CI / debug path.
 #   2. SdPresenter (sd_present_open/blit/close) — the LINUX host framebuffer
 #      sink: open /dev/fb0, probe real geometry (VSCREENINFO/FSCREENINFO),
 #      integer-scale + center-letterbox the surface honoring the physical
@@ -20,8 +20,15 @@
 # frame-pacing (game-specific) is intentionally left out.
 #
 # ⚠ sd_present_blit writes to the LIVE framebuffer — never call it from a test.
-# The fb0 path is Linux-specific (raw open/ioctl/lseek/write); the AGNOS sink
-# (kernel blit#39) is a future backend beside this one.
+# The fb0 path is Linux-specific; the AGNOS sink (kernel blit#39) is a future
+# backend beside this one. On AGNOS there is no /dev/fb0, so sd_present_open is 0 there.
+#
+# ⛔ NOTHING IN src/ MAKES A RAW syscall(). Every kernel call goes through the stdlib's sys_*
+# wrapper, because a raw NUMBER is another call on another target. Through 0.12.1 this file opened
+# with 2 and probed with 16, and on AGNOS those are `getpid` and `kill`: sd_surface_write_ppm took
+# the process id for a descriptor, wrote the picture to whatever that was (1 is stdout) and
+# answered SADISH_OK. The compiler reports neither number; .github/workflows/ci.yml refuses a raw
+# call in src/ and runs the suites as AGNOS binaries.
 #
 # ⛔ REFUSED ALLOCATIONS, 0.7.1. Both sinks draw from the sd_alloc seam, which a consumer's hook may
 # REFUSE. Every block is now checked, and the rule both sinks keep is that a refusal costs the
@@ -37,6 +44,33 @@
 # every call (MEASURED: 3 descriptors at entry, 3 after each of the nine refusals). Its group I is
 # also the only thing in the tree that presents out of RECYCLED memory, which is what makes the
 # three memsets below observable at all.
+
+# ---- the two opens, on every target ------------------------------
+# Open `path` to read and write, as it is. Returns the descriptor, or a negative number.
+# ⚠ AGNOS's open#7 takes (name, length, AO_* flags) where the others take (path, flags, mode), so
+# the same three words mean something else there. It has no NUL-terminated form: a null path has to
+# be answered here, where Linux's kernel answers EFAULT itself.
+fn _sd_open_rdwr(path): i64 {
+    if (path == 0) { return 0 - 14; }
+    #ifdef CYRIUS_TARGET_AGNOS
+    return sys_open(path, strlen(path), AO_RDWR);
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    return sys_open(path, 2, 0);   # O_RDWR
+    #endif
+}
+
+# Open `path` for writing, created if it is missing and emptied if it is not. Returns the
+# descriptor, or a negative number. A new file is 0644; that is AGNOS's own default for a create.
+fn _sd_open_create(path): i64 {
+    if (path == 0) { return 0 - 14; }
+    #ifdef CYRIUS_TARGET_AGNOS
+    return sys_open(path, strlen(path), AO_WRONLY | AO_CREAT | AO_TRUNC);
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    return sys_open(path, 577, 420);   # O_WRONLY|O_CREAT|O_TRUNC = 1|64|512, mode 0644
+    #endif
+}
 
 # ---- PPM sink (platform-neutral) --------------------------------
 # Write the decimal ASCII of a non-negative n into buf at off; return new off.
@@ -76,12 +110,14 @@ fn sd_ppm_header(buf, w, h): i64 {
 
 # @public — write the surface as a binary P6 PPM to `path`. BGRA -> RGB at
 # write time. Returns SADISH_OK; SADISH_ERR_BOUNDS for a null surface; SADISH_ERR_OOM if either
-# buffer is refused; SADISH_ERR_OTHER if the file won't open.
+# buffer is refused; SADISH_ERR_OTHER if the file won't open, does not take every byte, or reports an
+# error when it is closed (0.12.2: a full disk was SADISH_OK over a file cut short).
+# ⚠ SADISH_OK says that the kernel took the picture, not that it is on the disk: nothing here syncs.
 # ⛔ BOTH BUFFERS ARE TAKEN BEFORE THE open(), and that ORDER IS THE CONTRACT, not a style choice.
 # The open is O_TRUNC: opening first and then discovering the w*h*3 block was refused would leave
 # `path` a 0-BYTE FILE where a readable PPM used to be, plus an fd to close over a write that can
-# never happen. Allocating first means a refusal touches neither the file nor any fd — the sink
-# either writes a whole PPM or leaves the previous one exactly as it was.
+# never happen. Allocating first means a REFUSAL touches neither the file nor any fd. ⚠ A failed
+# WRITE or CLOSE is not like that: the file was emptied when it opened, and holds what got there.
 # ⚠ Byte-identical and figure-identical on every write that worked: the same two blocks, the same
 # two sizes, in the same order (MEASURED, programs/stride_test.cyr #81: 384 B for a 13x9 surface —
 # 32 for the header + 352 for 351 aligned). Only a FAILING call moved.
@@ -89,7 +125,8 @@ fn sd_ppm_header(buf, w, h): i64 {
 # not out of memory, so the OOM test on `rgb` is guarded by n > 0 and such a call still writes a
 # header-only PPM, as it did through 0.7.0. MEASURED on both trees with a hand-built w=0 h=4 header:
 # SADISH_OK and an 11-byte file, "P6\n0 4\n255\n" (programs/oom_test.cyr group K — dropping the
-# n > 0 guard turns that call into SADISH_ERR_OOM and fails it).
+# n > 0 guard turns that call into SADISH_ERR_OOM and fails it). The write of the pixels has the same
+# guard, for another reason: `rgb` is 0 there, and not every kernel takes a null buffer.
 # ⇒ src/raster.cyr's sd_canvas_clip_push_rect deliberately does NOT carve the same case out, and
 # says why: a 0-pixel write COMPLETES and leaves a valid file, while a 0-area clip push could only
 # hand back a node whose mask pointer is 0.
@@ -106,12 +143,10 @@ fn sd_surface_write_ppm(s, path): i64 {
     if (n > 0) {
         if (rgb == 0) { return SADISH_ERR_OOM; }
     }
-    # open(path, O_WRONLY|O_CREAT|O_TRUNC = 1|64|512 = 577, mode 0644 = 420)
-    # ⚠ RAW 2, not SYS_OPEN — deliberate, see the note above _sd_present_probe's ioctls.
-    var fd = syscall(2, path, 577, 420);
+    var fd = _sd_open_create(path);
     if (fd < 0) { return SADISH_ERR_OTHER; }
     var hlen = sd_ppm_header(hdr, w, h);
-    syscall(SYS_WRITE, fd, hdr, hlen);
+    var head = sys_write(fd, hdr, hlen);
     # ⚠ Row by row at the surface's stride, not one run of w*h pixels: on a WRAPPED
     # surface the bytes between one row's end and the next row's start are not its pixels.
     var j = 0;
@@ -129,8 +164,18 @@ fn sd_surface_write_ppm(s, path): i64 {
         }
         y = y + 1;
     }
-    syscall(SYS_WRITE, fd, rgb, n * 3);
-    syscall(SYS_CLOSE, fd);
+    # ⛔ NO PIXELS, NO WRITE. `rgb` is 0 then, and write(fd, 0, 0) is -1 on AGNOS where Linux answers 0:
+    # a header-only file that was written whole came back as SADISH_ERR_OTHER. mirshi answers as Linux
+    # does, so what holds this line in CI is programs/present_test.cyr group D, not the AGNOS run.
+    var body = 0;
+    if (n > 0) { body = sys_write(fd, rgb, n * 3); }
+    var closed = sys_close(fd);
+    # A write answers how many bytes it took: fewer than asked is a disk that filled, below 0 an error.
+    # ⚠ The close answers as well, and a filesystem may keep a write's failure until then: NFS and FUSE
+    # can, and AGNOS's ZFS commits the queued writes there, or says -1 and they are lost.
+    if (head != hlen) { return SADISH_ERR_OTHER; }
+    if (body != n * 3) { return SADISH_ERR_OTHER; }
+    if (closed < 0) { return SADISH_ERR_OTHER; }
     return SADISH_OK;
 }
 
@@ -152,7 +197,7 @@ var SD_PRESENTER_SIZE    = 72;
 # before its blit scratch pointer at +64 is ever stored, so no presenter with a null scratch can
 # reach sd_present_blit (which would memcpy through it).
 # ⛔ Split out of sd_present_open at 0.7.1 for ONE reason: sd_present_open's first act is
-# open("/dev/fb0"), and a test that ran it would be writing to the live display. Taking the fd as
+# open("/dev/fb0"), so it gets as far as this only on a machine with a framebuffer. Taking the fd as
 # an argument makes both refusals reachable from programs/oom_test.cyr with a regular file's fd.
 # _sd_present_probe is the only in-tree caller.
 # ⚠ It is also the only caller that chooses the geometry, which is why oom_test can build a
@@ -162,7 +207,7 @@ var SD_PRESENTER_SIZE    = 72;
 fn _sd_presenter_build(fd, xres, yres, bpp, pitch): i64 {
     var p = sd_alloc(SD_PRESENTER_SIZE);
     if (p == 0) {
-        syscall(SYS_CLOSE, fd);
+        sys_close(fd);
         return 0;
     }
     store64(p + SD_PRES_FD_OFFSET, fd);
@@ -172,7 +217,7 @@ fn _sd_presenter_build(fd, xres, yres, bpp, pitch): i64 {
     store64(p + SD_PRES_PITCH_OFFSET, pitch);
     var blit = sd_alloc(pitch * yres);
     if (blit == 0) {
-        syscall(SYS_CLOSE, fd);
+        sys_close(fd);
         return 0;
     }
     # ⛔ THIS memset IS THE LETTERBOX, not hygiene. sd_present_blit paints only the scaled surface;
@@ -195,18 +240,17 @@ fn _sd_presenter_build(fd, xres, yres, bpp, pitch): i64 {
 # the <= 0 fallbacks below are what turn that into 640x480x32. That is also what makes this entry
 # safe on a REGULAR FILE, which is the only fd programs/oom_test.cyr is willing to hand it.
 # ⛔ Split out of sd_present_open at 0.7.1 for the same reason as _sd_presenter_build: everything
-# above it in sd_present_open is open("/dev/fb0"), and a test that ran that would be writing to the
-# live display. sd_present_open_fd — the public entry 0.8.0 put in front of it — is the only in-tree
-# caller.
+# above it in sd_present_open is open("/dev/fb0"), which most test machines cannot open.
+# sd_present_open_fd — the public entry 0.8.0 put in front of it — is the only in-tree caller.
 fn _sd_present_probe(fd): i64 {
     var vinfo = sd_alloc(256);
     if (vinfo == 0) {
-        syscall(SYS_CLOSE, fd);
+        sys_close(fd);
         return 0;
     }
     var finfo = sd_alloc(256);
     if (finfo == 0) {
-        syscall(SYS_CLOSE, fd);
+        sys_close(fd);
         return 0;
     }
     # ⛔ THESE TWO memsets ARE WHAT MAKES "a device that answers nothing" MEAN 640x480x32. The
@@ -218,17 +262,13 @@ fn _sd_present_probe(fd): i64 {
     # Gated by programs/present_open_test.cyr group I.
     memset(vinfo, 0, 256);
     memset(finfo, 0, 256);
-    # ⚠ RAW 16, not SYS_IOCTL — and this is the one place the 0.9.1 sweep to the stdlib's
-    # target-dispatched constants deliberately STOPPED. Three of the five calls this file makes have
-    # a spelling that exists on every target sadish builds for (SYS_WRITE / SYS_CLOSE / SYS_LSEEK);
-    # the other two do not: aarch64 has no `open` at all (only `openat`, hence no SYS_OPEN), and
-    # AGNOS's ABI has no `ioctl` (hence no SYS_IOCTL). Naming them would break the `--aarch64` and
-    # `--agnos` link-checks outright, which is worse than the number being wrong on a path that
-    # cannot run there anyway: everything reached through these two calls is the LINUX /dev/fb0
-    # sink, and the header says so. The AGNOS sink is a separate backend (kernel blit#39), not a
-    # port of this one. ⇒ Leave them raw until that backend exists; do not "finish" the sweep.
-    syscall(16, fd, 0x4600, vinfo);   # ioctl FBIOGET_VSCREENINFO
-    syscall(16, fd, 0x4602, finfo);   # ioctl FBIOGET_FSCREENINFO
+    # AGNOS has no ioctl, so nothing is asked there: the "device that answers nothing" case above.
+    # ⚠ Left out, not called for its -38: the AGNOS stdlib has a sys_ioctl only since cyrius 6.7.9, and
+    # the bundle is compiled by its consumer's cyrius. One pinned lower could not build for AGNOS.
+    #ifndef CYRIUS_TARGET_AGNOS
+    sys_ioctl(fd, 0x4600, vinfo);     # FBIOGET_VSCREENINFO
+    sys_ioctl(fd, 0x4602, finfo);     # FBIOGET_FSCREENINFO
+    #endif
     var xres = load32(vinfo + 0);     # fb_var_screeninfo.xres
     var yres = load32(vinfo + 4);     # .yres
     var bpp  = load32(vinfo + 24);    # .bits_per_pixel
@@ -256,9 +296,10 @@ fn _sd_present_probe(fd): i64 {
 #   · fd < 0 is the one 0 that closes nothing and allocates nothing — it is what a failed open()
 #     already returned, so there is nothing to own. Passing an open() result straight in is
 #     therefore safe, which is exactly what sd_present_open_path does.
-#     ⚠ `< 0`, NOT `<= 0`: descriptor 0 is a descriptor. A process that closed its standard streams
-#     before opening the display gets 0 from the next open() and a presenter from here — driven,
-#     with stdin closed, by programs/present_open_test.cyr group D.
+#     ⚠ `< 0`, NOT `<= 0`: descriptor 0 is a descriptor. On Linux a process that closed its standard
+#     streams before opening the display gets 0 from the next open() and a presenter from here —
+#     driven, with stdin closed, by programs/present_open_test.cyr group D. (AGNOS's open() gives out
+#     numbers from 1.)
 # ⛔ NOT NEGATIVE IS THE ONLY THING CHECKED. `fd` must also be OPEN and opened for WRITING (O_RDWR or
 # O_WRONLY), and neither is verified here or anywhere below: the ioctls are allowed to fail by
 # design, and sd_present_blit lseeks and writes without checking either result. A caller that gets
@@ -275,8 +316,8 @@ fn _sd_present_probe(fd): i64 {
 # onto. Both ioctls fail on one (MEASURED: ENOTTY, -25), the zeroed probe buffers fall through to
 # 640x480x32 at a 2,560 B pitch, and the blit writes its band into the file at the same offsets it
 # would write to a display. ⛔ That geometry is sadish's FALLBACK, not the file's: no regular file
-# can answer FBIOGET_VSCREENINFO, so the ioctl-answered branch is gated by no suite anywhere —
-# programs/present_open_test.cyr says so in its own header rather than pretending otherwise.
+# can answer FBIOGET_VSCREENINFO. The ioctl-answered branch is gated by programs/present_geom_test.cyr,
+# and only on a machine that has a /dev/fb0 this user may open: a CI runner has none, and it skips.
 fn sd_present_open_fd(fd): i64 {
     if (fd < 0) { return 0; }
     return _sd_present_probe(fd);
@@ -294,7 +335,7 @@ fn sd_present_open_fd(fd): i64 {
 # displays nothing. programs/present_open_test.cyr reads the band back out of a regular file for
 # exactly that reason.
 fn sd_present_open_path(path): i64 {
-    return sd_present_open_fd(syscall(2, path, 2, 0));   # open O_RDWR
+    return sd_present_open_fd(_sd_open_rdwr(path));
 }
 
 # @public — open /dev/fb0 and probe geometry. Returns an SdPresenter, or 0 if
@@ -304,12 +345,11 @@ fn sd_present_open_path(path): i64 {
 # released, and all four refusal paths close it before returning. Through 0.7.0 the four blocks
 # were stored through unchecked, so a refused `vinfo` was a null-pointer memset and a refused
 # `blit` a presenter whose scratch was 0.
-# ⛔ WHAT IS GATED AND WHAT IS NOT, 0.8.0. Everything below the device name is reachable without a
-# display: programs/present_open_test.cyr drives sd_present_open_path and sd_present_open_fd over a
-# regular file under build/ and sweeps a refusing hook across all four blocks. What no suite may run
-# is THIS function, whose argument IS the live display — so what stays ungated is one line: the
-# string "/dev/fb0" and this delegation. An edit that misspelled the device, or dropped the call,
-# would leave every suite green; nothing but a display can tell.
+# ⛔ WHAT IS GATED AND WHERE. Everything below the device name is reachable without a display:
+# programs/present_open_test.cyr drives sd_present_open_path and sd_present_open_fd over a regular
+# file under build/ and sweeps a refusing hook across all four blocks. THIS function opens, probes
+# and allocates, and paints nothing, so programs/present_geom_test.cyr runs it on the real device
+# (0.11.0) — where there is one: with no /dev/fb0 it says so and asserts nothing.
 fn sd_present_open(): i64 {
     return sd_present_open_path("/dev/fb0");
 }
@@ -406,14 +446,14 @@ fn sd_present_blit(p, s): i64 {
     var rows = srows * scale;
     if (yoff + rows > yres) { rows = yres - yoff; }
     if (rows < 0) { rows = 0; }
-    syscall(SYS_LSEEK, fd, yoff * pitch, 0);                    # lseek SEEK_SET
-    syscall(SYS_WRITE, fd, blit + yoff * pitch, rows * pitch);  # write active band
+    sys_lseek(fd, yoff * pitch, 0);                    # SEEK_SET
+    sys_write(fd, blit + yoff * pitch, rows * pitch);  # write active band
     return SADISH_OK;
 }
 
 # @public — close the framebuffer fd.
 fn sd_present_close(p): i64 {
     if (p == 0) { return SADISH_OK; }
-    syscall(SYS_CLOSE, load64(p + SD_PRES_FD_OFFSET));
+    sys_close(load64(p + SD_PRES_FD_OFFSET));
     return SADISH_OK;
 }

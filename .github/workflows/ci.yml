@@ -27,8 +27,11 @@ jobs:
           set -e
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          # Download, then run. In `curl … | sh` a failed download is an empty script,
+          # which succeeds, and the next step finds no `cyrius`.
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Resolve dependencies (lock gate)
@@ -61,13 +64,13 @@ jobs:
           [ $fail -eq 0 ] || { echo "lint: warnings present"; exit 1; }
 
       - name: Format check
-        # ⚠ `cyrius fmt <file> --check` exits 0 on files the 6.6.6 formatter
-        # would still rewrite — MEASURED on programs/paint_focal_test.cyr,
-        # which --check called clean while `cyrius fmt` re-indented three
-        # continuation lines (and `cyrius audit`'s fmt stage failed it). So the
-        # --check exit code is NOT a gate. Format in place on the clean
-        # checkout and let git report the drift; lib/ is gitignored, so only
-        # tracked source can dirty the tree here.
+        # ⚠ `cyrius fmt <file> --check` exits 0 on files `cyrius fmt` would
+        # still rewrite: it accepts a continuation line indented by 4 a paren
+        # level, and the formatter writes 2. That is its design, and was so
+        # again at 6.7.24, MEASURED on the programs/paint_focal_test.cyr that
+        # 0.9.1 re-indented. So the --check exit code is NOT a gate. Format in
+        # place on the clean checkout and let git report the drift; lib/ is
+        # gitignored, so only tracked source can dirty the tree here.
         run: |
           for f in src/*.cyr programs/*.cyr tests/tcyr/*.tcyr; do
             [ -e "$f" ] || continue
@@ -105,15 +108,21 @@ jobs:
       - name: Verify ELF
         run: xxd -l 4 build/sadish-smoke | grep -q "7f45 4c46"
 
+      - name: No raw syscall in src/
+        # A raw number is another call on another target, and the compiler warns
+        # about only some of them. Through 0.12.1 the step below was green over
+        # `syscall(2, …)` and `syscall(16, …)`, open and ioctl on x86_64 Linux,
+        # getpid and kill on AGNOS. src/ calls the stdlib's sys_* wrappers.
+        run: |
+          if grep -nE '^[^#]*\bsyscall *\(' src/*.cyr; then
+            echo "src/ makes a raw syscall: use the stdlib's sys_* wrapper"; exit 1
+          fi
+          echo "src/: no raw syscall"
+
       - name: Cross-target link-check (aarch64 + AGNOS)
-        # AGNOS is the point of the stack, and 0.9.1 replaced src/'s raw x86_64
-        # syscall numbers with the stdlib's target-dispatched SYS_* constants
-        # (syscall 8 is `lseek` on x86_64 but `getxattr` on ELF-aarch64). That
-        # fix rots unless something gates it, so: cross-build, and FAIL on the
+        # Every module, on every target, whether or not a suite reaches it. The
+        # two steps after "Test (RUN suites)" run the suites there. FAIL on the
         # compiler's own "raw syscall" portability warning.
-        # ⚠ Link-check only — these binaries are not run here (no aarch64 or
-        # AGNOS host). The suites stay x86_64, and programs/ keeps its raw
-        # numbers deliberately: host-only tests are never cross-compiled.
         run: |
           mkdir -p build
           fail=0
@@ -143,6 +152,43 @@ jobs:
             "./build/$name" || { echo "FAIL: $t"; exit 1; }
           done
           for f in tests/tcyr/*.tcyr; do [ -e "$f" ] || continue; cyrius test "$f" || exit 1; done
+
+      - name: Test (aarch64, under qemu)
+        # The same suites as aarch64 binaries. They are static, so qemu-user is
+        # all they need.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user
+          for t in programs/smoke.cyr programs/*_test.cyr; do
+            name=$(basename "$t" .cyr)-aarch64
+            echo "== $t (aarch64) =="
+            cyrius build --aarch64 "$t" "build/$name"
+            qemu-aarch64 "./build/$name" || { echo "FAIL: $t (aarch64)"; exit 1; }
+          done
+
+      - name: Test (AGNOS, under mirshi)
+        # The same suites as AGNOS binaries. mirshi runs one on the Linux kernel
+        # and translates its AGNOS system calls: that proves sadish's side of
+        # each call, not the AGNOS kernel's. The version is the test harness's,
+        # not a toolchain pin; the binary is checked against its release's own
+        # SHA256SUMS before it runs. --root keeps its files inside the checkout.
+        env:
+          MIRSHI_VERSION: "1.13.1"
+        run: |
+          base="https://github.com/MacCracken/mirshi/releases/download/$MIRSHI_VERSION"
+          curl -sSfL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/mirshi" "$base/mirshi"
+          curl -sSfL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/SHA256SUMS" "$base/SHA256SUMS"
+          want=$(awk '$2 == "build/mirshi" || $2 == "mirshi" { print $1 }' "$RUNNER_TEMP/SHA256SUMS")
+          got=$(sha256sum "$RUNNER_TEMP/mirshi" | awk '{ print $1 }')
+          [ -n "$want" ] && [ "$want" = "$got" ] || {
+            echo "mirshi $MIRSHI_VERSION: checksum is $got, its release says $want"; exit 1; }
+          chmod +x "$RUNNER_TEMP/mirshi"
+          for t in programs/smoke.cyr programs/*_test.cyr; do
+            name=$(basename "$t" .cyr)-agnos
+            echo "== $t (AGNOS) =="
+            cyrius build --agnos "$t" "build/$name"
+            "$RUNNER_TEMP/mirshi" --root "$PWD" "build/$name" || { echo "FAIL: $t (AGNOS)"; exit 1; }
+          done
 
   security:
     name: Security Scan

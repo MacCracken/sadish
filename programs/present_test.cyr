@@ -1,18 +1,108 @@
-# programs/present_test.cyr — RUN test for the PPM sink.
+# programs/present_test.cyr — RUN test for the two sinks of present.cyr, on every target.
 #
 # SAFE: never touches /dev/fb0 (that would scribble on the live display).
-# Draws a 4x2 surface, writes a P6 PPM, reads it back, and asserts the header
-# + the first two pixels. Exit code = number of failed checks (0 = PASS).
+# A) Draws a 4x2 surface, writes a P6 PPM, reads it back, and asserts the length, the header
+#    + the first two pixels.
+# B) Linux: a PPM the file does not take whole is an error, not SADISH_OK.
+# C) Opens a presenter on a regular file by name, blits, and reads the band back; a missing file
+#    and a null path are 0.
+# D) Linux, where the kernel takes a seccomp filter: a close that fails is an error too, a surface
+#    with no pixels is SADISH_OK on a kernel that refuses a null buffer, as AGNOS's does, and the
+#    probe does ask the device for its geometry.
+# ⭐ CI runs every suite as an x86_64, an aarch64 and an AGNOS binary, and the calls held here are
+# the ones that differ between them. Through 0.12.1 sd_surface_write_ppm wrote no file at all on
+# AGNOS and answered SADISH_OK. present_open_test holds the presenter in far more detail.
+# Exit code = number of failed checks (0 = PASS); each failure prints its check number.
 
 include "src/lib.cyr"
 
 var g_fails = 0;
+var g_n = 0;
 
 fn check(got, want): i64 {
+    g_n = g_n + 1;
     if (got == want) { return 0; }
     g_fails = g_fails + 1;
+    var m = "present_test: check failed at #";
+    syscall(1, 2, m, strlen(m));
+    fmt_int_fd(2, g_n);
+    syscall(1, 2, " got ", 5);
+    fmt_int_fd(2, got);
+    syscall(1, 2, " want ", 6);
+    fmt_int_fd(2, want);
+    syscall(1, 2, "\n", 1);
     return 1;
 }
+
+# Read up to n bytes of `path` from offset `off` into buf; returns the count, or a negative number.
+fn read_at(path, off, buf, n): i64 {
+    var fd = file_open(path, 0, 0);        # O_RDONLY
+    if (fd < 0) { return fd; }
+    sys_lseek(fd, off, 0);                 # SEEK_SET
+    var got = sys_read(fd, buf, n);
+    sys_close(fd);
+    return got;
+}
+
+# The number the next open gets. It is the lowest free one, so it moves up when a call before it left
+# a descriptor open.
+fn next_fd(): i64 {
+    var fd = file_open("build/present_test.ppm", 0, 0);
+    sys_close(fd);
+    return fd;
+}
+
+# The largest file this process may write: RLIMIT_FSIZE's soft value, `hard` left as it is.
+# setrlimit(2) has no wrapper in the stdlib, and its number is per architecture.
+#ifdef CYRIUS_TARGET_LINUX
+fn set_file_limit(soft, hard): i64 {
+    var lim[16];
+    store64(&lim, soft);
+    store64(&lim + 8, hard);
+    #ifdef CYRIUS_ARCH_X86
+    return syscall(160, 1, &lim);
+    #endif
+    #ifdef CYRIUS_ARCH_AARCH64
+    return syscall(164, 1, &lim);
+    #endif
+}
+
+# One call into present.cyr, in a child process whose system call `nr` the kernel answers with
+# `verdict`, in seccomp's terms, instead of making it: every such call for `which` = ANY, and for
+# NULL_BUFFER only one whose second argument is 0. With a surface the call is
+# sd_surface_write_ppm(s, path), and the child exits with its answer; with s = 0 it is
+# sd_present_open_path(path). Returns the exit code, 128 + the signal that ended the child, or
+# NO_FILTER if the kernel refuses the filter, as qemu-user does.
+var NO_FILTER = 77;
+var ANY = 0;
+var NULL_BUFFER = 0xFFFFFFFF;
+fn filtered(nr, which, verdict, s, path): i64 {
+    var pid = sys_fork();
+    if (pid < 0) { return pid; }
+    if (pid == 0) {
+        var f[56];                                                     # seven struct sock_filter
+        store64(&f, 0x20);                                             # load the call's number
+        store64(&f + 8, 0x04000015 | (nr << 32));                      # not `nr`: skip four
+        store64(&f + 16, 0x20 | (24 << 32));                           # the second argument's low half
+        store64(&f + 24, 0x54 | (which << 32));                        # and it with `which`
+        store64(&f + 32, 0x01000015);                                  # not 0: skip one
+        store64(&f + 40, 0x06 | (verdict << 32));
+        store64(&f + 48, 0x06 | (0x7FFF0000 << 32));                   # let it through
+        var prog[16];                                                  # struct sock_fprog
+        store64(&prog, 7);
+        store64(&prog + 8, &f);
+        sys_prctl(4, 0, 0, 0, 0);                                      # PR_SET_DUMPABLE: no core file
+        sys_prctl(38, 1, 0, 0, 0);                                     # PR_SET_NO_NEW_PRIVS
+        if (sys_prctl(22, 2, &prog, 0, 0) != 0) { sys_exit(NO_FILTER); } # PR_SET_SECCOMP, a filter
+        if (s != 0) { sys_exit(sd_surface_write_ppm(s, path)); }
+        sys_exit(sd_present_open_path(path) == 0);
+    }
+    var st = 0;
+    if (sys_waitpid(pid, &st, 0) != pid) { return 0 - 1; }
+    if (WIFEXITED(st) == 0) { return 128 + (st & 127); }
+    return WEXITSTATUS(st);
+}
+#endif
 
 fn main(): i64 {
     alloc_init();
@@ -21,15 +111,20 @@ fn main(): i64 {
     sd_plot(s, 0, 0, sd_rgb(255, 0, 0));   # red
     sd_plot(s, 1, 0, sd_rgb(0, 255, 0));   # green
 
+    # ── A) A WHOLE PPM ──
+    # A bigger one goes first, to a path that is not there: the write creates the file, and the
+    # second write leaves none of it behind.
+    var big = sd_surface_new(16, 16);
     var path = "build/present_test.ppm";
-    check(sd_surface_write_ppm(s, path), SADISH_OK);
-
-    # read it back
-    var fd = syscall(2, path, 0, 0);       # open O_RDONLY
-    if (fd < 0) { g_fails = g_fails + 1; }
     var buf = alloc(256);
-    syscall(0, fd, buf, 256);              # read
-    syscall(3, fd);
+    xunlink(path);
+    check(sd_surface_write_ppm(big, path), SADISH_OK);                 # 1
+    var low = next_fd();
+    check(low >= 0, 1);                                                # 2
+    check(read_at(path, 700, buf, 256), 13 + 16 * 16 * 3 - 700);       # 3 — "P6\n16 16\n255\n" is 13
+    check(sd_surface_write_ppm(s, path), SADISH_OK);                   # 4
+    check(read_at(path, 0, buf, 256), 11 + 4 * 2 * 3);                 # 5 — all 35 bytes, and no more
+    check(next_fd(), low);                                             # 6 — and the file is closed
 
     # header "P6\n4 2\n255\n" = 11 bytes
     check(load8(buf + 0), 80);    # P
@@ -53,8 +148,96 @@ fn main(): i64 {
     check(load8(buf + 15), 255);
     check(load8(buf + 16), 0);
 
+    # and the smallest picture there is: one pixel, three bytes after the header
+    var one = "build/present_test_one.ppm";
+    xunlink(one);
+    check(sd_surface_write_ppm(sd_surface_new(1, 1), one), SADISH_OK);
+    check(read_at(one, 0, buf, 256), 11 + 3);
+
+    # ── B) A FILE THAT DOES NOT TAKE IT ALL ──
+    # A file-size limit stands in for a full disk: the write that crosses it is cut short. 64 bytes
+    # take the 11-byte header and part of a 16x16 surface's 768; 4 bytes do not take the header of a
+    # 0-pixel surface, which has no pixels whose write could report it instead.
+    #ifdef CYRIUS_TARGET_LINUX
+    var none = alloc(SD_SURFACE_SIZE);
+    memset(none, 0, SD_SURFACE_SIZE);
+    store64(none + SD_SURFACE_HEIGHT_OFFSET, 4);
+    var cut = "build/present_test_cut.ppm";
+    var old = alloc(16);
+    check(sys_getrlimit(1, old), 0);
+    signal_ignore(25);                                                 # SIGXFSZ, or the limit kills us
+    check(set_file_limit(64, load64(old + 8)), 0);
+    check(sd_surface_write_ppm(big, cut), SADISH_ERR_OTHER);           # ⭐ SADISH_OK through 0.12.1
+    check(read_at(cut, 0, buf, 256), 64);                              # what fitted is what is there
+    check(set_file_limit(4, load64(old + 8)), 0);
+    check(sd_surface_write_ppm(none, cut), SADISH_ERR_OTHER);          # ⭐ the header alone
+    check(set_file_limit(load64(old), load64(old + 8)), 0);
+    signal_default(25);
+    check(sd_surface_write_ppm(big, cut), SADISH_OK);                  # and with room again
+    check(read_at(cut, 700, buf, 256), 13 + 768 - 700);
+    check(next_fd(), low);                                             # the failed writes closed theirs
+    #endif
+
+    # ── C) THE PRESENTER, OPENED BY NAME ──
+    # The geometry is the fallback, 640x480x32 at 2,560 bytes a row: nothing here answers an ioctl.
+    # 4x2 scales by 160, so the band starts on row (480 - 320) / 2 = 80 and is 320 rows long.
+    var gone = "build/present_test_missing.fb";
+    xunlink(gone);
+    check(sd_present_open_path(gone), 0);                              # ⛔ a presenter on AGNOS before
+    check(sd_present_open_path(0), 0);
+    check(sd_surface_write_ppm(s, 0), SADISH_ERR_OTHER);
+    #ifdef CYRIUS_TARGET_AGNOS
+    check(sd_present_open(), 0);                                       # there is no /dev/fb0 there
+    #endif
+    var fb = "build/present_test.fb";
+    var mk = file_open(fb, 577, 420);                                  # O_WRONLY|O_CREAT|O_TRUNC, 0644
+    check(mk >= 0, 1);
+    sys_close(mk);
+    var p = sd_present_open_path(fb);
+    check(p != 0, 1);
+    if (p != 0) {
+        check(load64(p + SD_PRES_XRES_OFFSET), 640);
+        check(load64(p + SD_PRES_YRES_OFFSET), 480);
+        check(load64(p + SD_PRES_PITCH_OFFSET), 2560);
+        check(sd_present_blit(p, s), SADISH_OK);
+        check(sys_read(load64(p + SD_PRES_FD_OFFSET), buf, 4), 0);     # opened to read too: 0 at the end
+        check(sd_present_close(p), SADISH_OK);
+        check(read_at(fb, 80 * 2560, buf, 4), 4);
+        check(load32(buf), 0xFFFF0000);                                # pixel (0,0), red, opaque
+        check(read_at(fb, 80 * 2560 + 160 * 4, buf, 4), 4);
+        check(load32(buf), 0xFF00FF00);                                # pixel (1,0), green
+        check(read_at(fb, 400 * 2560 - 4, buf, 8), 4);                 # and the band ends on row 400
+    }
+
+    check(next_fd(), low);
+
+    # ── D) WHAT THE KERNEL ANSWERS, AND WHAT IT IS ASKED ──
+    # Both writes are taken whole and the close alone reports the loss, as it may on a network file
+    # system. Then a kernel that answers -1 to a write from a null buffer, whatever its length: AGNOS's
+    # does, and a 0-pixel surface has no pixel buffer. mirshi answers 0 there, as Linux does. Last the
+    # probe: nothing here answers its ioctls, so only a child that dies of asking shows that it asked.
+    # x86_64 has to take the filter; an aarch64 binary under qemu-user cannot.
+    #ifdef CYRIUS_TARGET_LINUX
+    var driven = 1;
+    #ifdef CYRIUS_ARCH_AARCH64
+    if (filtered(SYS_CLOSE, ANY, 0x50000 | 28, s, cut) == NO_FILTER) { driven = 0; }
+    #endif
+    if (driven == 1) {
+        check(sd_surface_write_ppm(big, cut), SADISH_OK);
+        # ⭐ SADISH_OK through 0.12.1
+        check(filtered(SYS_CLOSE, ANY, 0x50000 | 28, s, cut), SADISH_ERR_OTHER);
+        check(read_at(cut, 0, buf, 256), 35);                          # and every byte is there
+        check(filtered(SYS_WRITE, NULL_BUFFER, 0x50000 | 1, none, cut), SADISH_OK); # ⭐ no such write
+        check(read_at(cut, 0, buf, 256), 11);                          # the header, and only it
+        check(filtered(SYS_IOCTL, ANY, 0x80000000, 0, fb), 128 + 31);  # SIGSYS
+    } else {
+        var no = "present_test: no seccomp filter here, so group D did not run\n";
+        syscall(1, 1, no, strlen(no));
+    }
+    #endif
+
     if (g_fails == 0) {
-        var ok = "present_test: PASS (PPM write+readback)\n";
+        var ok = "present_test: PASS (the PPM writer, and the presenter opened by name)\n";
         syscall(1, 1, ok, strlen(ok));
     } else {
         var bad = "present_test: FAIL\n";
@@ -64,4 +247,4 @@ fn main(): i64 {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+syscall(SYS_EXIT, exit_code);

@@ -168,10 +168,10 @@ fn st_verify(): i64 {
 
 # Read a whole small file into buf; returns the byte count.
 fn st_slurp(path, buf, cap): i64 {
-    var fd = syscall(2, path, 0, 0);
+    var fd = file_open(path, 0, 0);
     if (fd < 0) { return 0 - 1; }
-    var n = syscall(0, fd, buf, cap);
-    syscall(3, fd);
+    var n = sys_read(fd, buf, cap);
+    sys_close(fd);
     return n;
 }
 
@@ -444,7 +444,7 @@ fn main(): i64 {
 
     # Presenter, 32 bpp: 13x9 into 30x22 at a 32-px pitch -> scale 2, letterbox (2, 2).
     # O_RDWR|O_CREAT|O_TRUNC on a regular file — never /dev/fb0.
-    var fd = syscall(2, "build/stride_test.fb", 578, 420);
+    var fd = file_open("build/stride_test.fb", 578, 420);
     check(fd >= 0, 1);                                                 # 89
     var pw = st_presenter(fd, 30, 22, 32, 128);
     var pp = st_presenter(fd, 30, 22, 32, 128);
@@ -465,7 +465,7 @@ fn main(): i64 {
     var c51 = sd_surface_pixel_at(g_ws, 5, 1);
     var p565 = ((((c51 >> 16) & 255) >> 3) << 11) | ((((c51 >> 8) & 255) >> 2) << 5) | ((c51 & 255) >> 3);
     check(load16(load64(qw + 64) + (2 + 2) * 64 + (2 + 10) * 2), p565); # 97
-    syscall(3, fd);
+    sys_close(fd);
     check(st_guard_bad(), 0);                                          # 98
 
     # ── K) sd_put — the packed form, kept working ─────────────────────
@@ -505,4 +505,4 @@ fn main(): i64 {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+syscall(SYS_EXIT, exit_code);

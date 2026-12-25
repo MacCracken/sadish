@@ -5,6 +5,109 @@ All notable changes to sadish are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.12.2] - 2026-12-24 — the 6.7.24 pin, and the PPM writer works on AGNOS
+
+A patch release: **no API, no ABI, no rendering change.** The toolchain pin moves 6.7.18 → 6.7.24 and
+`lib/` is re-resolved: 27 files (25 before; `alloc_scope.cyr` and `mmap.cyr` are new), every one
+byte-identical to the 6.7.24 store, 23 of the other 25 changed since 6.7.18. The bump itself needed
+no source change beyond the version probe (`sadish_version()` → 1202). The sidecar names the same
+three leaves, in another order (`alloc`, `syscalls`, `string`). 35 RUN suites green; `lint`, `vet`,
+`fmt` and `distlib --check` clean; no build prints a warning.
+
+⚠ **The bundle needs cyrius 6.6.5 or newer in the consumer that compiles it.** `sd_present_blit` calls
+the stdlib's `sys_lseek`, which Linux has from there on. On an older pin a consumer that presents
+does not build for Linux any more, where 0.12.1 built from 6.6.0 on, the oldest tried.
+
+⛔ **Output does not move.** 480 measurements over 60 random paths (fills under both rules and both
+coverage modes, plain, styled and dashed strokes, clips, solid, gradient, pattern and premultiplied
+writers, bounds) are identical between 0.12.1 at 6.7.18 and this release at 6.7.24, on x86_64, on
+aarch64 under qemu and on AGNOS under mirshi. agnos's `refagree`, a separate rasteriser, agrees
+byte for byte with the default fill on all 200 of its paths.
+
+### Fixed — on AGNOS the PPM writer wrote no file and answered `SADISH_OK`
+
+`src/present.cyr` still opened with `syscall(2, …)` and probed with `syscall(16, …)`. Those are `open`
+and `ioctl` on x86_64 Linux; on AGNOS they are `getpid` and `kill`. So there:
+- `sd_surface_write_ppm` took the process id for a descriptor, wrote the picture to whatever that
+  number was, created no file, and returned `SADISH_OK`.
+- `sd_present_open`, with no `/dev/fb0` to open, and `sd_present_open_path` on a missing file
+  returned a presenter over that same number, where 0 is the documented answer.
+
+Every kernel call in `src/` now goes through the stdlib's `sys_*` wrapper, `open` through two private
+helpers, because AGNOS's takes other arguments. The PPM writer works on AGNOS. The presenter still
+has no AGNOS display behind it: `sd_present_open` is 0 there, so a caller falls back to the writer as
+documented. AGNOS has no ioctl, so the probe asks none there.
+
+⚠ The compiler warns about neither number, so CI's cross-target step was green over both.
+
+### Fixed — a PPM cut short was `SADISH_OK`
+
+On every target. `sd_surface_write_ppm` did not look at what its two writes and its close answered, so
+a full disk left a truncated PPM and a report of success. It returns `SADISH_ERR_OTHER` now when the
+file does not take every byte, or when closing it reports an error. NFS and FUSE can keep a write's
+failure until the close, and AGNOS's ZFS commits the queued writes there. ⚠ The file that was there
+is gone by then. A refused allocation still touches nothing. ⚠ `SADISH_OK` does not say that the
+picture is on the disk: the writer does not sync.
+
+A surface without pixels is still `SADISH_OK` and a file with only the header, and so it is on AGNOS.
+The writer leaves the empty write out: its buffer is null, and the AGNOS kernel answers -1 to that
+where Linux answers 0.
+
+`sd_present_blit` does not look at its write either, and that stays: `sd_present_open_fd`'s header
+says so and `present_open_test` asserts it. Whether it should is now a 1.0 question in the roadmap.
+
+### Added — the suites run on aarch64 and AGNOS, not only link
+
+CI builds all 35 suites for both targets and runs them: aarch64 under qemu, AGNOS under
+[mirshi](https://github.com/MacCracken/mirshi) 1.13.1, which translates AGNOS system calls on the
+Linux kernel. ⚠ That proves sadish's side of each call, not the AGNOS kernel's. `present_geom_test`
+needs a framebuffer: it skips on a CI runner, and always on AGNOS.
+- The same 35 suites were run once by hand on the AGNOS 1.58.2 kernel, booted in QEMU with 2 GB, and
+  none failed. CI does not repeat that. ⚠ With 512 MB `flatten_bound_test` ends in a page fault: it
+  allocates 319 MB in all, and its own copy of the 0.7.0 flattener does not check for a refusal.
+- CI also refuses a raw `syscall(` in `src/`.
+- `programs/present_test.cyr` holds both fixes. Against 0.12.1's `present.cyr` it fails 3 checks on
+  x86_64, 2 on aarch64 and 27 on AGNOS. A file-size limit cuts its writes short, and a seccomp filter
+  in a child process makes a close fail, or refuses a write from a null buffer as the AGNOS kernel
+  does. qemu takes no filter, so that part runs on x86_64 only.
+- 27 one-line mutations of `present.cyr` were tried, and 23 fail `present_test` on at least one
+  target. One changes no answer. One refuses descriptor 0, and fails `present_open_test`. The other
+  two drop one of the probe's two ioctls, which takes a real framebuffer to see: `present_geom_test`
+  caught the first here, and not the second, because this machine's line length is the fallback's too.
+- `programs/` leaves through `SYS_EXIT` and uses the stdlib for files and ioctls. 60 is not `exit` on
+  AGNOS, and 65536 and 8 are not `O_DIRECTORY` and `lseek` on aarch64.
+- `present_open_test` counts its descriptors with `fd_kind#111` on AGNOS, which has no `/proc`. Its
+  descriptor-0 group follows the number it is given there: the AGNOS kernel never gives out 0.
+
+### Changed — the workflows download the toolchain installer before they run it
+
+In `curl … | sh` a failed download is an empty script, which succeeds, and the job stopped a step later
+at a missing `cyrius`. The download is retried now, and the step fails if it does not come.
+
+### Changed — corrected notes
+
+- `cyrius fmt --check` passing a file `cyrius fmt` would rewrite is its design (it accepts a
+  continuation indented by 4, and writes 2), not a fault to wait out. It still does so at 6.7.24, so
+  CI keeps formatting in place.
+- `cyrius doc` prints a whole header since 6.7.21. `docs/api.md` stays written by hand.
+- `src/present.cyr` and `present_open_test` said no suite reaches `sd_present_open` or an answered
+  ioctl, and that one that did would write to the display. `present_geom_test` has since 0.11.0, on a
+  machine with a framebuffer, and `sd_present_open` paints nothing.
+- The README said that agnos's `refagree` pulls sadish by a git tag. It includes the bundle by a
+  relative path.
+
+### Measured — what the pin costs
+
+| | 0.12.1 at 6.7.18 | 0.12.2 at 6.7.24 | |
+|---|---:|---:|---|
+| smoke, `CYRIUS_DCE=1` (CI's build) | 18,864 | **8,712** | **−53.8%** |
+| all 36 `programs/*.cyr` (no DCE) | 9,892,968 | 8,545,920 | −13.6% |
+| smoke, `--aarch64` | 334,168 | 331,360 | −0.8% |
+| smoke, `--agnos` | 277,392 | 237,280 | −14.5% |
+| the 480 measurements twice over, median user time of 15 interleaved runs | 13.49 s | 10.78 s | −20.1% |
+
+⚠ The timing was taken on a busy machine: read the direction, not the digits.
+
 ## [0.12.1] - 2026-10-29 — the 6.7.18 pin, and what execution coverage found
 
 A patch release: **no API, no ABI, no rendering change.** The toolchain pin moves 6.7.9 → 6.7.18 and
